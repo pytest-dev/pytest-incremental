@@ -8,7 +8,9 @@ Copyright (c) 2011-2018 Eduardo Naufel Schettino
 
 __version__ = (0, 5, 0)
 
+import fnmatch
 import os
+import sys
 import json
 import functools
 from collections import defaultdict
@@ -374,6 +376,27 @@ class OutdatedReporter(ZeroReporter):
 ##################### end doit section
 
 
+def _fnmatch_path(pattern, path):
+    """Match path against a glob pattern following pytest fnmatch_ex logic."""
+    if os.sep not in pattern and '/' not in pattern:
+        return fnmatch.fnmatch(os.path.basename(path), pattern)
+    if sys.platform.startswith('win') and '/' in pattern:
+        pattern = pattern.replace('/', os.sep)
+    if os.path.isabs(path) and not os.path.isabs(pattern):
+        pattern = '*%s%s' % (os.sep, pattern)
+    return fnmatch.fnmatch(path, pattern)
+
+
+def _is_venv(dir_path):
+    """Return True if dir_path looks like a Python virtual environment."""
+    return (
+        os.path.isfile(os.path.join(dir_path, 'pyvenv.cfg'))
+        or os.path.isfile(os.path.join(dir_path, 'conda-meta', 'history'))
+        or os.path.isfile(os.path.join(dir_path, 'bin', 'activate'))
+        or os.path.isfile(os.path.join(dir_path, 'Scripts', 'activate'))
+    )
+
+
 class IncrementalControl(object):
     '''control which modules need to execute tests
 
@@ -382,12 +405,41 @@ class IncrementalControl(object):
     '''
     DB_FILE = '.pytest-incremental'
 
-    def __init__(self, pkg_folders):
+    def __init__(self, pkg_folders, norecursedirs=None, ignore=None,
+                 ignore_glob=None, collect_in_virtualenv=False):
         assert isinstance(pkg_folders, list)
         self.test_files = None
+        self.norecursedirs = tuple(norecursedirs or ())
+        self.ignore_paths = set(
+            os.path.normcase(os.path.abspath(p)) for p in (ignore or ())
+        )
+        self.ignore_globs = [
+            os.path.normcase(os.path.abspath(p)) for p in (ignore_glob or ())
+        ]
+        self.collect_in_virtualenv = collect_in_virtualenv
         self.py_files = []
         for pkg in pkg_folders:
             self.py_files.extend(self._get_pkg_modules(pkg))
+
+    def _is_ignored_path(self, path):
+        """Return True if path matches --ignore or --ignore-glob."""
+        norm_path = os.path.normcase(os.path.abspath(path))
+        if norm_path in self.ignore_paths:
+            return True
+        return any(fnmatch.fnmatch(norm_path, pat) for pat in self.ignore_globs)
+
+    def _is_ignored_dir(self, dir_path):
+        """Return True if dir_path should not be descended into."""
+        if os.path.basename(dir_path) == '__pycache__':
+            return True
+        if self._is_ignored_path(dir_path):
+            return True
+        if not self.collect_in_virtualenv and _is_venv(dir_path):
+            return True
+        abs_dir = os.path.abspath(dir_path)
+        return any(
+            _fnmatch_path(pat, abs_dir) for pat in self.norecursedirs
+        )
 
     def _get_pkg_modules(self, pkg_name, get_sub_folders=True):
         """get all package modules recursively
@@ -395,13 +447,18 @@ class IncrementalControl(object):
         :param get_sub_folders: (bool) search sub-folders even if they are
                                 not python packages
         """
-        pkg_glob = os.path.join(pkg_name, "*.py")
-        this_modules = glob.glob(pkg_glob)
+        this_modules = []
         for dirname, dirnames, filenames in os.walk(pkg_name):
-            for subdirname in dirnames:
-                sub_path = os.path.join(dirname, subdirname)
-                if get_sub_folders or PyModule.is_pkg(sub_path):
-                    this_modules.extend(self._get_pkg_modules(sub_path))
+            dirnames[:] = [
+                d for d in dirnames
+                if (get_sub_folders or PyModule.is_pkg(os.path.join(dirname, d)))
+                and not self._is_ignored_dir(os.path.join(dirname, d))
+            ]
+            for filename in filenames:
+                if filename.endswith('.py'):
+                    file_path = os.path.join(dirname, filename)
+                    if not self._is_ignored_path(file_path):
+                        this_modules.append(file_path)
         return this_modules
 
     def _run_doit(self, sel_tasks, reporter=None, doit_vars=None):
@@ -471,7 +528,6 @@ class IncrementalControl(object):
 
 ### py.test integration
 
-import glob
 import pytest
 
 def pytest_addoption(parser):
@@ -574,12 +630,19 @@ class IncrementalPlugin(object):
                             self.graph_dependencies))
 
         # pkg_folders to watch can never be empty, if not specified use CWD
-        pkg_folders = [os.path.abspath(p) for p in
-                       session.config.option.watch_path]
+        config = session.config
+        pkg_folders = [os.path.abspath(p) for p in opts.watch_path]
         if not pkg_folders:
             pkg_folders = [os.getcwd()]
 
-        self.control = IncrementalControl(pkg_folders)
+        self.control = IncrementalControl(
+            pkg_folders,
+            norecursedirs=config.getini('norecursedirs'),
+            ignore=config.getoption('ignore', default=None),
+            ignore_glob=config.getoption('ignore_glob', default=None),
+            collect_in_virtualenv=config.getoption(
+                'collect_in_virtualenv', default=False),
+        )
 
 
     def pytest_collection_modifyitems(self, session, config, items):
@@ -594,6 +657,13 @@ class IncrementalPlugin(object):
         test_files = set((str(i.fspath) for i in items))
         self.test_files = test_files
         self.control.test_files = test_files
+        known_files = set(self.control.py_files)
+        missing_tests = [
+            f for f in test_files
+            if f.endswith('.py') and f not in known_files
+        ]
+        if missing_tests:
+            self.control.py_files.extend(missing_tests)
 
         # list dependencies doesnt care about current state of outdated
         if self.list_dependencies or self.graph_dependencies:

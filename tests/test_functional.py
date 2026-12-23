@@ -202,3 +202,75 @@ def test_inc_path(testdir, capsys):
         line.startswith('sub/test_x.py::test_foo PASSED')
         for line in out
     )
+
+
+def test_norecursedirs(testdir, capsys):
+    testdir.makefile(
+        '.ini',
+        pytest='[pytest]\nnorecursedirs = ignored **/snapshots\n',
+    )
+    testdir.makepyfile(test_ok=TEST_SAMPLE)
+    ignored = testdir.mkdir('ignored')
+    ignored.join('mod_ignored.py').write('x = 1\n')
+    snaps = testdir.mkdir('sub').mkdir('snapshots')
+    snaps.join('mod_snap.py').write('y = 2\n')
+
+    testdir.inline_run('--inc-deps')
+    out = capsys.readouterr()[0].splitlines()
+    assert ' - test_ok.py: test_ok.py' in out
+    assert not any('mod_ignored.py' in line for line in out)
+    assert not any('mod_snap.py' in line for line in out)
+
+    rec = testdir.inline_run('--inc')
+    results = get_results(rec)
+    assert results['test_foo', 'call'] == 'passed'
+    assert results['test_bar', 'call'] == 'passed'
+
+
+def test_ignore_options(testdir, capsys):
+    testdir.makepyfile(test_ok=TEST_SAMPLE)
+    ignored_dir = testdir.mkdir('ignored_dir')
+    ignored_dir.join('mod_dir.py').write('x = 1\n')
+    testdir.tmpdir.join('ignored_file.py').write('y = 2\n')
+    glob_dir = testdir.mkdir('glob_dir')
+    glob_dir.join('mod_glob.py').write('z = 3\n')
+
+    testdir.inline_run(
+        '--inc-deps',
+        '--ignore=ignored_dir',
+        '--ignore=ignored_file.py',
+        '--ignore-glob=*glob_dir*',
+    )
+    out = capsys.readouterr()[0].splitlines()
+    assert ' - test_ok.py: test_ok.py' in out
+    assert not any('mod_dir.py' in line for line in out)
+    assert not any('ignored_file.py' in line for line in out)
+    assert not any('mod_glob.py' in line for line in out)
+
+
+def test_ignore_virtualenv(testdir, capsys):
+    testdir.makepyfile(test_ok=TEST_SAMPLE)
+    venv_dir = testdir.mkdir('custom_env')
+    venv_dir.join('pyvenv.cfg').write('home = /usr/bin\n')
+    venv_dir.join('site_mod.py').write('x = 1\n')
+
+    testdir.inline_run('--inc-deps')
+    out = capsys.readouterr()[0].splitlines()
+    assert ' - test_ok.py: test_ok.py' in out
+    assert not any('site_mod.py' in line for line in out)
+
+    testdir.inline_run('--inc-deps', '--collect-in-virtualenv')
+    out_venv = capsys.readouterr()[0].splitlines()
+    assert any('site_mod.py' in line for line in out_venv)
+
+
+def test_explicit_ignored_test_file(testdir):
+    testdir.makefile('.ini', pytest='[pytest]\nnorecursedirs = ignored\n')
+    ignored = testdir.mkdir('ignored')
+    test_file = ignored.join('test_explicit.py')
+    test_file.write(TEST_SAMPLE)
+
+    rec = testdir.inline_run('--inc', str(test_file))
+    results = get_results(rec)
+    assert results['test_foo', 'call'] == 'passed'
+    assert results['test_bar', 'call'] == 'passed'
