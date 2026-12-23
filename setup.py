@@ -32,7 +32,7 @@ setup(name = 'pytest-incremental',
       install_requires = [
           'import_deps >= 0.1.0',
           'doit >= 0.31.1',
-          'pytest >= 6.0',
+          'pytest >= 7.4',
       ],
       entry_points = {
         'pytest11': ['pytest_incremental = pytest_incremental'],

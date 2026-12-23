@@ -1,6 +1,8 @@
 import os
 import sys
 
+from pytest_incremental import IncrementalControl
+
 pytest_plugins = 'pytester', 'pytest_incremental'
 
 
@@ -202,3 +204,51 @@ def test_inc_path(testdir, capsys):
         line.startswith('sub/test_x.py::test_foo PASSED')
         for line in out
     )
+
+
+def list_deps(testdir, *args):
+    """return the watched modules as shown by --inc-deps"""
+    result = testdir.runpytest('--inc-deps', *args)
+    return sorted(line.split(':')[0][len(' - '):]
+                  for line in result.outlines if line.startswith(' - '))
+
+
+def test_ignored_by_pytest_is_not_watched(testdir):
+    testdir.makeini("""
+        [pytest]
+        norecursedirs = not_recursed
+    """)
+    testdir.makepyfile(**{
+        'test_it': TEST_SAMPLE,
+        'pkg/sub/mod': '',
+        'not_recursed/sub/mod': '',
+        'ignored/mod': '',
+        'glob_ignored/mod': '',
+        'ignored_file': '',
+        'virtualenv/lib/mod': '',
+    })
+    testdir.tmpdir.join('virtualenv', 'pyvenv.cfg').write('')
+    # older versions of pytest look for the activate script
+    for scripts, name in (('bin', 'activate'), ('Scripts', 'activate')):
+        testdir.tmpdir.join('virtualenv', scripts, name).ensure()
+
+    watched = list_deps(testdir, '--ignore=ignored', '--ignore=ignored_file.py',
+                        '--ignore-glob=glob*')
+    assert watched == [os.path.join('pkg', 'sub', 'mod.py'), 'test_it.py']
+
+
+def test_given_test_file_in_ignored_folder(testdir):
+    testdir.makeini("""
+        [pytest]
+        norecursedirs = slow
+    """)
+    testdir.makepyfile(**{'test_it': TEST_SAMPLE, 'slow/test_slow': TEST_SAMPLE})
+    test_slow = os.path.join('slow', 'test_slow.py')
+    assert test_slow not in list_deps(testdir)
+    assert test_slow in list_deps(testdir, test_slow)
+
+
+def test_every_module_is_found_once(tmpdir):
+    tmpdir.join('a', 'b', 'c', 'mod.py').ensure()
+    control = IncrementalControl([str(tmpdir)])
+    assert control.py_files == [str(tmpdir.join('a', 'b', 'c', 'mod.py'))]
