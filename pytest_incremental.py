@@ -382,27 +382,30 @@ class IncrementalControl(object):
     '''
     DB_FILE = '.pytest-incremental'
 
-    def __init__(self, pkg_folders):
+    def __init__(self, pkg_folders, is_ignored=lambda path: False):
+        """
+        :param pkg_folders: (list - str) folders to search for modules
+        :param is_ignored: (callable) whether to skip a file or folder
+        """
         assert isinstance(pkg_folders, list)
         self.test_files = None
         self.py_files = []
         for pkg in pkg_folders:
-            self.py_files.extend(self._get_pkg_modules(pkg))
+            self.py_files.extend(self._get_pkg_modules(pkg, is_ignored))
 
-    def _get_pkg_modules(self, pkg_name, get_sub_folders=True):
-        """get all package modules recursively
-        :param pkg_name: (str) path to search for python modules
-        :param get_sub_folders: (bool) search sub-folders even if they are
-                                not python packages
-        """
-        pkg_glob = os.path.join(pkg_name, "*.py")
-        this_modules = glob.glob(pkg_glob)
+    @staticmethod
+    def _get_pkg_modules(pkg_name, is_ignored):
+        """get all python modules in a folder and its sub-folders"""
+        modules = []
         for dirname, dirnames, filenames in os.walk(pkg_name):
-            for subdirname in dirnames:
-                sub_path = os.path.join(dirname, subdirname)
-                if get_sub_folders or PyModule.is_pkg(sub_path):
-                    this_modules.extend(self._get_pkg_modules(sub_path))
-        return this_modules
+            # os.walk does not enter folders that are removed from the list
+            dirnames[:] = [name for name in dirnames
+                           if not is_ignored(os.path.join(dirname, name))]
+            for name in filenames:
+                path = os.path.join(dirname, name)
+                if name.endswith('.py') and not is_ignored(path):
+                    modules.append(path)
+        return modules
 
     def _run_doit(self, sel_tasks, reporter=None, doit_vars=None):
         """load this file as dodo file to collect tasks"""
@@ -471,7 +474,7 @@ class IncrementalControl(object):
 
 ### py.test integration
 
-import glob
+import pathlib
 import pytest
 
 def pytest_addoption(parser):
@@ -579,7 +582,13 @@ class IncrementalPlugin(object):
         if not pkg_folders:
             pkg_folders = [os.getcwd()]
 
-        self.control = IncrementalControl(pkg_folders)
+        # let pytest decide, so that norecursedirs, --ignore, virtualenvs...
+        # are handled in the same way as for the collection of tests
+        def is_ignored(path):
+            return bool(session.config.hook.pytest_ignore_collect(
+                collection_path=pathlib.Path(path), config=session.config))
+
+        self.control = IncrementalControl(pkg_folders, is_ignored)
 
 
     def pytest_collection_modifyitems(self, session, config, items):
@@ -594,6 +603,9 @@ class IncrementalPlugin(object):
         test_files = set((str(i.fspath) for i in items))
         self.test_files = test_files
         self.control.test_files = test_files
+        # tests given on the command line may be in an ignored folder
+        given = set(path for path in test_files if path.endswith('.py'))
+        self.control.py_files = sorted(given.union(self.control.py_files))
 
         # list dependencies doesnt care about current state of outdated
         if self.list_dependencies or self.graph_dependencies:

@@ -3,6 +3,14 @@
 Changes
 =======
 
+0.7.0 (*unreleased*)
+====================
+
+- do not watch files that pytest ignores: `norecursedirs`, `--ignore`, virtualenvs... #9
+- fix slow search for modules in nested folders
+- require pytest 7.4
+
+
 0.6.0 (*2021-04-25*)
 ====================
 
